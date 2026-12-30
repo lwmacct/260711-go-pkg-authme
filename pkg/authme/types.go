@@ -28,27 +28,58 @@ const (
 
 type Principal = model.Principal
 type Authentication = model.Authentication
-type Authorizer = model.Authorizer
-type AuthorizerFunc func(context.Context, Authentication) error
 
-func (f AuthorizerFunc) Authorize(ctx context.Context, authentication Authentication) error {
-	return f(ctx, authentication)
+// Decision is the result of authorization for one authenticated request.
+// Allowed is the explicit allow/deny decision; Roles are the effective
+// application roles, opaque strings chosen by the application. Reason is for
+// server-side logging and should not be sent to clients.
+type Decision struct {
+	Allowed bool
+	Roles   []string
+	Reason  string
 }
-func Chain(authorizers ...Authorizer) Authorizer {
-	configured := append([]Authorizer(nil), authorizers...)
-	return AuthorizerFunc(func(ctx context.Context, authentication Authentication) error {
-		for _, authorizer := range configured {
-			if authorizer != nil {
-				if err := authorizer.Authorize(ctx, authentication); err != nil {
-					return err
-				}
+
+// HasAnyRole reports whether the decision grants any of the requested roles.
+func (d Decision) HasAnyRole(roles ...string) bool {
+	for _, want := range roles {
+		for _, role := range d.Roles {
+			if role == want {
+				return true
 			}
 		}
-		return nil
-	})
+	}
+	return false
 }
+
+// Policy turns an authenticated identity into an authorization decision.
+// Return Decision{Allowed: false} for a denial. Return a non-nil error only
+// when the policy backend itself failed; the caller maps that to 503.
+type Policy interface {
+	Decide(context.Context, Authentication) (Decision, error)
+}
+
+// PolicyFunc adapts a function to Policy.
+type PolicyFunc func(context.Context, Authentication) (Decision, error)
+
+func (f PolicyFunc) Decide(ctx context.Context, authentication Authentication) (Decision, error) {
+	return f(ctx, authentication)
+}
+
 func AuthenticationFromContext(ctx context.Context) (Authentication, bool) {
 	return model.AuthenticationFromContext(ctx)
+}
+
+type decisionKey struct{}
+
+// ContextWithDecision stores an authorization decision in ctx.
+func ContextWithDecision(ctx context.Context, decision Decision) context.Context {
+	return context.WithValue(ctx, decisionKey{}, decision)
+}
+
+// DecisionFromContext returns the decision stored by RequireAccess.
+func DecisionFromContext(ctx context.Context) (Decision, bool) {
+	decision, ok := ctx.Value(decisionKey{}).(Decision)
+	return decision, ok
 }
 
 type SessionIssuer interface {

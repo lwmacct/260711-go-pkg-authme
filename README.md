@@ -23,6 +23,7 @@ GET    /authme/callback/github
   "status": "authenticated",
   "method": "github",
   "access": "granted",
+  "roles": ["admin"],
   "methods": [
     { "id": "token", "flow": "secret", "label": "Access token" },
     { "id": "github", "flow": "redirect", "label": "GitHub" }
@@ -56,6 +57,7 @@ import (
 	"github.com/lwmacct/260711-go-pkg-authme/pkg/authme"
 	"github.com/lwmacct/260711-go-pkg-authme/pkg/authme/adapters/dexgithub"
 	"github.com/lwmacct/260711-go-pkg-authme/pkg/authme/adapters/statictoken"
+	"github.com/lwmacct/260711-go-pkg-authme/pkg/authme/rolemap"
 )
 
 tokenMethod, err := statictoken.New(statictoken.Config{
@@ -80,7 +82,11 @@ if err != nil {
 	log.Fatal(err)
 }
 
-githubUsers, err := dexgithub.NewUsernameAuthorizer([]string{"lwmacct"})
+roles, err := rolemap.New(rolemap.Config{
+	Rules: []rolemap.Rule{
+		{Provider: "github", Username: "lwmacct", Roles: []string{"admin"}},
+	},
+})
 if err != nil {
 	log.Fatal(err)
 }
@@ -93,7 +99,7 @@ auth, err := authme.New(authme.Config{
 			{ID: "2026-07", Secret: os.Getenv("AUTHME_SESSION_KEY")},
 		},
 	},
-}, authme.WithMethods(tokenMethod, githubMethod), authme.WithAuthorizer(githubUsers))
+}, authme.WithMethods(tokenMethod, githubMethod), authme.WithPolicy(roles))
 if err != nil {
 	log.Fatal(err)
 }
@@ -101,7 +107,14 @@ if err != nil {
 mux := http.NewServeMux()
 mux.Handle(auth.PathPrefix()+"/", auth.Handler())
 mux.Handle("/api/", auth.RequireAccess(api))
+mux.Handle("/api/admin/", auth.RequireRole("admin")(adminAPI))
 ```
+
+`authme.WithPolicy` 接受任意 `authme.Policy`。`Policy.Decide` 返回
+`Decision{Allowed, Roles, Reason}`：`Allowed: false` 表示拒绝，返回 error 只表示策略后端故障。
+`rolemap` 是可选的通用角色映射策略，只按 method/provider/subject/username/email 匹配，
+不包含 GitHub 或业务语义。单管理员就是一条 rule；多角色就是多条 rule，roles 取并集。
+`RequireRole` 内部复用 `RequireAccess`，不会重复执行 policy；没有角色时 fail closed 返回 403。
 
 Session key 是 base64url 编码的 32 字节随机值，可使用以下命令生成：
 

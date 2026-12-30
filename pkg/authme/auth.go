@@ -18,7 +18,7 @@ type Auth struct {
 	prefix         string
 	origins        trustedOrigins
 	codec          *session.Codec
-	authorizer     Authorizer
+	policy         Policy
 	methods        []Method
 	infos          []MethodInfo
 	byID           map[string]Method
@@ -54,7 +54,7 @@ func New(config Config, options ...Option) (*Auth, error) {
 	if err != nil {
 		return nil, err
 	}
-	auth := &Auth{prefix: normalized.Prefix, origins: origins, codec: codec, authorizer: runtime.authorizer, methods: append([]Method(nil), runtime.methods...), byID: make(map[string]Method, len(runtime.methods))}
+	auth := &Auth{prefix: normalized.Prefix, origins: origins, codec: codec, policy: runtime.policy, methods: append([]Method(nil), runtime.methods...), byID: make(map[string]Method, len(runtime.methods))}
 	for _, method := range auth.methods {
 		if method == nil {
 			return nil, fmt.Errorf("%w: nil authentication method", ErrInvalidConfig)
@@ -154,20 +154,35 @@ func (a *Auth) Authenticate(r *http.Request) (Authentication, error) {
 	}
 	return Authentication{Method: envelope.Method, Transport: TransportSession, CredentialID: envelope.Session.CredentialID, Principal: principal}, nil
 }
-func (a *Auth) Authorize(ctx context.Context, authentication Authentication) error {
-	if a.authorizer == nil {
-		return nil
+
+// Decide runs the configured authorization policy. A nil policy allows every
+// authenticated identity. A returned error means the policy backend failed,
+// not that access was denied; denial is Decision{Allowed: false}.
+func (a *Auth) Decide(ctx context.Context, authentication Authentication) (Decision, error) {
+	if a.policy == nil {
+		return Decision{Allowed: true}, nil
 	}
-	if err := a.authorizer.Authorize(ctx, authentication); err != nil {
-		if errors.Is(err, ErrForbidden) {
-			return err
-		}
-		return err
-	}
-	return nil
+	return a.policy.Decide(ctx, authentication)
 }
+
 func (a *Auth) RequireAuthenticated(next http.Handler) http.Handler { return a.require(next, false) }
 func (a *Auth) RequireAccess(next http.Handler) http.Handler        { return a.require(next, true) }
+
+// RequireRole authenticates, runs the policy, and requires any of the named
+// roles. It must wrap the final handler directly; it composes RequireAccess.
+func (a *Auth) RequireRole(roles ...string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return a.RequireAccess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			decision, ok := DecisionFromContext(r.Context())
+			if !ok || !decision.Allowed || !decision.HasAnyRole(roles...) {
+				WriteError(w, http.StatusForbidden, "access_forbidden", "Access forbidden")
+				return
+			}
+			next.ServeHTTP(w, r)
+		}))
+	}
+}
+
 func (a *Auth) require(next http.Handler, authorize bool) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		authentication, err := a.Authenticate(r)
@@ -183,17 +198,20 @@ func (a *Auth) require(next http.Handler, authorize bool) http.Handler {
 			WriteError(w, http.StatusForbidden, "invalid_origin", "Invalid request origin")
 			return
 		}
+		ctx := model.ContextWithAuthentication(r.Context(), authentication)
 		if authorize {
-			if err := a.Authorize(r.Context(), authentication); err != nil {
-				if errors.Is(err, ErrForbidden) {
-					WriteError(w, http.StatusForbidden, "access_forbidden", "Access forbidden")
-				} else {
-					WriteError(w, http.StatusServiceUnavailable, "authorization_unavailable", "Authorization unavailable")
-				}
+			decision, err := a.Decide(r.Context(), authentication)
+			if err != nil {
+				WriteError(w, http.StatusServiceUnavailable, "authorization_unavailable", "Authorization unavailable")
 				return
 			}
+			if !decision.Allowed {
+				WriteError(w, http.StatusForbidden, "access_forbidden", "Access forbidden")
+				return
+			}
+			ctx = ContextWithDecision(ctx, decision)
 		}
-		next.ServeHTTP(w, r.WithContext(model.ContextWithAuthentication(r.Context(), authentication)))
+		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }
 
@@ -205,12 +223,14 @@ const (
 	SessionStatusSignedOut     SessionStatus = "signed-out"
 	AccessStatusGranted        AccessStatus  = "granted"
 	AccessStatusDenied         AccessStatus  = "denied"
+	AccessStatusUnavailable    AccessStatus  = "unavailable"
 )
 
 type SessionResponse struct {
 	Status   SessionStatus `json:"status"`
 	Method   string        `json:"method,omitempty"`
 	Access   AccessStatus  `json:"access,omitempty"`
+	Roles    []string      `json:"roles,omitempty"`
 	Methods  []MethodInfo  `json:"methods"`
 	Identity *Principal    `json:"identity,omitempty"`
 }
@@ -227,8 +247,15 @@ func (a *Auth) session(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	response.Status, response.Method, response.Identity, response.Access = SessionStatusAuthenticated, authentication.Method, &authentication.Principal, AccessStatusGranted
-	if err := a.Authorize(r.Context(), authentication); err != nil {
+	decision, err := a.Decide(r.Context(), authentication)
+	switch {
+	case err != nil:
+		response.Access = AccessStatusUnavailable
+	case !decision.Allowed:
 		response.Access = AccessStatusDenied
+	default:
+		response.Access = AccessStatusGranted
+		response.Roles = decision.Roles
 	}
 	writeJSON(w, http.StatusOK, response)
 }

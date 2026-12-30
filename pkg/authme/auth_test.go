@@ -166,17 +166,20 @@ func TestUnsafeSessionRequestRequiresTrustedOrigin(t *testing.T) {
 func TestRequireAccessDistinguishesDenialFromAuthorizerFailure(t *testing.T) {
 	tests := []struct {
 		name   string
-		err    error
+		policy authme.Policy
 		status int
 		code   string
 	}{
-		{name: "denied", err: authme.ErrForbidden, status: http.StatusForbidden, code: "access_forbidden"},
-		{name: "unavailable", err: errors.New("policy backend unavailable"), status: http.StatusServiceUnavailable, code: "authorization_unavailable"},
+		{name: "denied", policy: authme.PolicyFunc(func(context.Context, authme.Authentication) (authme.Decision, error) {
+			return authme.Decision{Allowed: false}, nil
+		}), status: http.StatusForbidden, code: "access_forbidden"},
+		{name: "unavailable", policy: authme.PolicyFunc(func(context.Context, authme.Authentication) (authme.Decision, error) {
+			return authme.Decision{}, errors.New("policy backend unavailable")
+		}), status: http.StatusServiceUnavailable, code: "authorization_unavailable"},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
-			authorizer := authme.AuthorizerFunc(func(context.Context, authme.Authentication) error { return test.err })
-			auth := newTestAuthWithOptions(t, newTokenMethod(t), authme.WithAuthorizer(authorizer))
+			auth := newTestAuthWithOptions(t, newTokenMethod(t), authme.WithPolicy(test.policy))
 
 			request := httptest.NewRequest(http.MethodGet, "https://tool.example.com/api/resource", nil)
 			request.Header.Set("Authorization", "Bearer "+testToken)
@@ -188,6 +191,89 @@ func TestRequireAccessDistinguishesDenialFromAuthorizerFailure(t *testing.T) {
 				t.Fatalf("unexpected response: status=%d body=%q", recorder.Code, recorder.Body.String())
 			}
 		})
+	}
+}
+
+func TestRequireRoleUsesDecision(t *testing.T) {
+	policy := authme.PolicyFunc(func(context.Context, authme.Authentication) (authme.Decision, error) {
+		return authme.Decision{Allowed: true, Roles: []string{"admin"}}, nil
+	})
+	auth := newTestAuthWithOptions(t, newTokenMethod(t), authme.WithPolicy(policy))
+	request := httptest.NewRequest(http.MethodGet, "https://tool.example.com/api/admin", nil)
+	request.Header.Set("Authorization", "Bearer "+testToken)
+
+	allowed := httptest.NewRecorder()
+	auth.RequireRole("admin")(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})).ServeHTTP(allowed, request)
+	if allowed.Code != http.StatusNoContent {
+		t.Fatalf("admin role was rejected: %d body=%q", allowed.Code, allowed.Body.String())
+	}
+
+	denied := httptest.NewRecorder()
+	auth.RequireRole("operator")(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})).ServeHTTP(denied, request)
+	if denied.Code != http.StatusForbidden {
+		t.Fatalf("missing role was accepted: %d body=%q", denied.Code, denied.Body.String())
+	}
+}
+
+func TestRequireAccessStoresDecision(t *testing.T) {
+	policy := authme.PolicyFunc(func(context.Context, authme.Authentication) (authme.Decision, error) {
+		return authme.Decision{Allowed: true, Roles: []string{"admin", "operator"}}, nil
+	})
+	auth := newTestAuthWithOptions(t, newTokenMethod(t), authme.WithPolicy(policy))
+	request := httptest.NewRequest(http.MethodGet, "https://tool.example.com/api/resource", nil)
+	request.Header.Set("Authorization", "Bearer "+testToken)
+	recorder := httptest.NewRecorder()
+	auth.RequireAccess(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		decision, ok := authme.DecisionFromContext(r.Context())
+		if !ok || !decision.Allowed || !decision.HasAnyRole("admin") {
+			t.Fatalf("decision = %#v, ok = %v", decision, ok)
+		}
+		w.WriteHeader(http.StatusNoContent)
+	})).ServeHTTP(recorder, request)
+	if recorder.Code != http.StatusNoContent {
+		t.Fatalf("status = %d body=%q", recorder.Code, recorder.Body.String())
+	}
+}
+
+func TestSessionExposesRoles(t *testing.T) {
+	policy := authme.PolicyFunc(func(context.Context, authme.Authentication) (authme.Decision, error) {
+		return authme.Decision{Allowed: true, Roles: []string{"admin"}}, nil
+	})
+	auth := newTestAuthWithOptions(t, newTokenMethod(t), authme.WithPolicy(policy))
+	cookie := loginCookie(t, auth, testToken)
+	request := httptest.NewRequest(http.MethodGet, "https://tool.example.com/authme/session", nil)
+	request.AddCookie(cookie)
+	recorder := httptest.NewRecorder()
+	auth.Handler().ServeHTTP(recorder, request)
+	var response authme.SessionResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Access != authme.AccessStatusGranted || len(response.Roles) != 1 || response.Roles[0] != "admin" {
+		t.Fatalf("unexpected session response: %#v", response)
+	}
+}
+
+func TestSessionMarksPolicyUnavailable(t *testing.T) {
+	policy := authme.PolicyFunc(func(context.Context, authme.Authentication) (authme.Decision, error) {
+		return authme.Decision{}, errors.New("policy backend unavailable")
+	})
+	auth := newTestAuthWithOptions(t, newTokenMethod(t), authme.WithPolicy(policy))
+	cookie := loginCookie(t, auth, testToken)
+	request := httptest.NewRequest(http.MethodGet, "https://tool.example.com/authme/session", nil)
+	request.AddCookie(cookie)
+	recorder := httptest.NewRecorder()
+	auth.Handler().ServeHTTP(recorder, request)
+	var response authme.SessionResponse
+	if err := json.Unmarshal(recorder.Body.Bytes(), &response); err != nil {
+		t.Fatal(err)
+	}
+	if response.Access != authme.AccessStatusUnavailable || len(response.Roles) != 0 {
+		t.Fatalf("unexpected session response: %#v", response)
 	}
 }
 

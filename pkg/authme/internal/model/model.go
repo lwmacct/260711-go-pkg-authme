@@ -61,9 +61,6 @@ type Authentication struct {
 	Principal    Principal `json:"identity"`
 }
 
-type Authorizer interface {
-	Authorize(context.Context, Authentication) error
-}
 type contextKey struct{}
 
 func ContextWithAuthentication(ctx context.Context, authentication Authentication) context.Context {

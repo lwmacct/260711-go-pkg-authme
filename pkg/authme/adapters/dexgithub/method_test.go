@@ -1,12 +1,8 @@
 package dexgithub
 
 import (
-	"context"
 	"encoding/json"
-	"errors"
 	"testing"
-
-	"github.com/lwmacct/260711-go-pkg-authme/pkg/authme"
 )
 
 func TestEnabledIsApplicationSwitch(t *testing.T) {
@@ -22,7 +18,7 @@ func TestEnabledIsApplicationSwitch(t *testing.T) {
 	}
 }
 
-func TestMapClaimsAndUsernameAuthorizer(t *testing.T) {
+func TestMapClaims(t *testing.T) {
 	principal, err := mapClaims(json.RawMessage(`{
 		"sub":"dex-subject","preferred_username":"LwMacct","name":"User",
 		"federated_claims":{"connector_id":"github","user_id":"42"}
@@ -32,17 +28,6 @@ func TestMapClaimsAndUsernameAuthorizer(t *testing.T) {
 	}
 	if principal.Provider != "github" || principal.ProviderUserID != "42" || principal.AvatarURL != "https://avatars.githubusercontent.com/u/42?v=4" {
 		t.Fatalf("unexpected principal: %#v", principal)
-	}
-	authorizer, err := NewUsernameAuthorizer([]string{"lwmacct"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := authorizer.Authorize(context.Background(), authme.Authentication{Principal: principal}); err != nil {
-		t.Fatalf("allowed principal was rejected: %v", err)
-	}
-	principal.Username = "visitor"
-	if err := authorizer.Authorize(context.Background(), authme.Authentication{Principal: principal}); !errors.Is(err, authme.ErrForbidden) {
-		t.Fatalf("unexpected denied error: %v", err)
 	}
 }
 

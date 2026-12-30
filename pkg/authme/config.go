@@ -48,10 +48,10 @@ func (f ClockFunc) Now() time.Time { return f() }
 
 type Option interface{ apply(*authOptions) error }
 type authOptions struct {
-	methods    []Method
-	authorizer Authorizer
-	random     io.Reader
-	clock      Clock
+	methods []Method
+	policy  Policy
+	random  io.Reader
+	clock   Clock
 }
 type optionFunc func(*authOptions) error
 
@@ -60,8 +60,8 @@ func WithMethods(methods ...Method) Option {
 	configured := append([]Method(nil), methods...)
 	return optionFunc(func(options *authOptions) error { options.methods = append([]Method(nil), configured...); return nil })
 }
-func WithAuthorizer(authorizer Authorizer) Option {
-	return optionFunc(func(options *authOptions) error { options.authorizer = authorizer; return nil })
+func WithPolicy(policy Policy) Option {
+	return optionFunc(func(options *authOptions) error { options.policy = policy; return nil })
 }
 func WithRandom(random io.Reader) Option {
 	return optionFunc(func(options *authOptions) error { options.random = random; return nil })
